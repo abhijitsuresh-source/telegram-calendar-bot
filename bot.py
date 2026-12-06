@@ -22,6 +22,7 @@ from supabase import create_client
 
 logging.basicConfig(format="%(asctime)s | %(levelname)s | %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 TELEGRAM_TOKEN    = os.environ["TELEGRAM_TOKEN"]
 GROQ_API_KEY      = os.environ["GROQ_API_KEY"]
@@ -32,6 +33,9 @@ GOOGLE_CREDS_FILE = os.environ.get("GOOGLE_CREDENTIALS_FILE", "google_credential
 GOOGLE_CALENDAR_ID = os.environ.get("GOOGLE_CALENDAR_ID", "primary")
 TIMEZONE          = os.environ.get("TIMEZONE", "Asia/Kolkata")
 SCOPES            = ["https://www.googleapis.com/auth/calendar.events"]
+# Groq models are configurable from Render env vars so future shutdowns need no code change.
+GROQ_MODEL        = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+GROQ_VISION_MODEL = os.environ.get("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
 
 groq_client = Groq(api_key=GROQ_API_KEY)
 supabase    = create_client(SUPABASE_URL, SUPABASE_KEY)
@@ -319,17 +323,17 @@ def parse_json(raw):
 # ── Groq helpers ───────────────────────────────────────────────────────────────
 def detect_intent(text: str) -> str:
     r = groq_client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=GROQ_MODEL, reasoning_effort="low",
         messages=[
             {"role": "system", "content": INTENT_PROMPT},
             {"role": "user", "content": text}
         ],
-        temperature=0, max_tokens=20)
+        temperature=0, max_tokens=300)
     return r.choices[0].message.content.strip().upper()
 
 def extract_text(text: str) -> list:
     r = groq_client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=GROQ_MODEL, reasoning_effort="low",
         messages=[
             {"role": "system", "content": EXTRACT_PROMPT.format(today=today_str())},
             {"role": "user", "content": text}
@@ -340,7 +344,7 @@ def extract_text(text: str) -> list:
 def extract_image(image_bytes: bytes, mime_type: str) -> list:
     b64 = base64.b64encode(image_bytes).decode()
     r = groq_client.chat.completions.create(
-        model="meta-llama/llama-4-scout-17b-16e-instruct",
+        model=GROQ_VISION_MODEL,
         messages=[{"role": "system", "content": EXTRACT_PROMPT.format(today=today_str())},
                   {"role": "user", "content": [
                       {"type": "text", "text": "Extract all tasks and events:"},
@@ -377,7 +381,7 @@ def parse_edit_instruction(instruction: str, events: list) -> dict:
         for i, ev in enumerate(events)
     ])
     r = groq_client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=GROQ_MODEL, reasoning_effort="low",
         messages=[{"role": "user", "content": EDIT_PROMPT.format(events=event_list, instruction=instruction)}],
         temperature=0)
     return parse_json(r.choices[0].message.content)
@@ -385,7 +389,7 @@ def parse_edit_instruction(instruction: str, events: list) -> dict:
 # ── Supabase helpers ───────────────────────────────────────────────────────────
 def parse_invite(text: str) -> dict:
     r = groq_client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=GROQ_MODEL, reasoning_effort="low",
         messages=[{"role": "user", "content": INVITE_PROMPT.format(today=today_str()) + "\nUser message: " + text}],
         temperature=0)
     return parse_json(r.choices[0].message.content)
@@ -779,7 +783,7 @@ def parse_cancel_invite_instruction(instruction: str, invites: list) -> dict:
         for i, inv in enumerate(invites)
     ])
     r = groq_client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=GROQ_MODEL, reasoning_effort="low",
         messages=[{"role": "user", "content": CANCEL_INVITE_PROMPT.format(
             invites=invite_list, instruction=instruction)}],
         temperature=0)
@@ -1871,12 +1875,22 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args): pass
 
 # ── Main ───────────────────────────────────────────────────────────────────────
+async def on_error(update, context):
+    logger.error("Unhandled error", exc_info=context.error)
+    try:
+        if update and getattr(update, "effective_message", None):
+            await update.effective_message.reply_text(
+                "Sorry, something went wrong on my side. Please try again in a minute.")
+    except Exception:
+        pass
+
 def main():
     global telegram_app
     Thread(target=lambda: HTTPServer(("0.0.0.0", 8080), Handler).serve_forever(), daemon=True).start()
     logger.info("Web server started on port 8080")
 
     telegram_app = Application.builder().token(TELEGRAM_TOKEN).build()
+    telegram_app.add_error_handler(on_error)
     telegram_app.add_handler(CommandHandler("start", cmd_start))
     telegram_app.add_handler(CommandHandler("subscribe", cmd_subscribe))
     telegram_app.add_handler(CommandHandler("cancel", cmd_cancel))
